@@ -1,6 +1,11 @@
 #!/bin/bash
 # Shared Zipline upload helpers. Source after setup.sh (needs $api_key, $BASE_URL
 # and the UPLOAD_* settings from upload_config).
+#
+# Progress: call progress_start before zipline_upload and progress_finish after
+# it to show a Plasma job notification (Scripts/upload-progress.py). Both are
+# optional; without them, or if the helper can't run, uploads behave the same
+# minus the progress bar.
 
 CURL_RESPONSE=""
 CURL_HTTP_CODE=""
@@ -11,6 +16,17 @@ ZIPLINE_MAX_FILE_SIZE_BYTES=0
 ZIPLINE_CHUNKS_ENABLED=true
 ZIPLINE_CHUNK_SIZE_BYTES=$((25 * 1024 * 1024))
 ZIPLINE_PARTIAL_THRESHOLD_BYTES=$((50 * 1024 * 1024))
+
+# zipline_upload returns this when the user cancelled from the notification.
+ZIPLINE_CANCEL_STATUS=130
+ZIPLINE_CANCELLED=false
+CURL_PID=""
+PROGRESS_FD=""
+PROGRESS_PID=""
+PROGRESS_FIFO=""
+PROGRESS_SHOWN=false    # set by progress_finish: did a job notification appear?
+PROGRESS_DONE_BYTES=0   # bytes from files already fully uploaded in this run
+PROGRESS_PREFIX=""      # e.g. "File 2/3: ", set by the caller for multi-file runs
 
 size_to_bytes() {
   python3 - "$1" <<'PY'
@@ -88,6 +104,127 @@ run_curl() {
   return $curl_status
 }
 
+progress_emit() {
+  [ -n "$PROGRESS_FD" ] || return 0
+  printf '%s\n' "$*" >&"$PROGRESS_FD" 2>/dev/null
+  return 0
+}
+
+zipline_cancel() {
+  ZIPLINE_CANCELLED=true
+  [ -n "$CURL_PID" ] && kill "$CURL_PID" 2>/dev/null
+  return 0
+}
+
+# progress_start TOTAL_BYTES LABEL
+# Starts the notification helper. It signals this shell with USR1 on cancel.
+progress_start() {
+  local total=$1 label=$2 helper="$HOME/Scripts/upload-progress.py"
+  PROGRESS_DONE_BYTES=0
+  PROGRESS_SHOWN=false
+  ZIPLINE_CANCELLED=false
+  [ -z "$PROGRESS_FD" ] || return 0
+  [ -f "$helper" ] && command -v python3 >/dev/null 2>&1 || return 0
+
+  PROGRESS_FIFO=$(mktemp -u "${XDG_RUNTIME_DIR:-/tmp}/zipline-progress.XXXXXX")
+  if ! mkfifo -m 600 "$PROGRESS_FIFO" 2>/dev/null; then
+    PROGRESS_FIFO=""
+    return 0
+  fi
+
+  # A helper that dies early must not kill the upload with SIGPIPE.
+  trap '' PIPE
+  trap zipline_cancel USR1
+
+  python3 "$helper" "$$" <"$PROGRESS_FIFO" 2>/dev/null &
+  PROGRESS_PID=$!
+  exec {PROGRESS_FD}>"$PROGRESS_FIFO"
+
+  progress_emit "start $total $label"
+  progress_emit "state Sending request"
+}
+
+# progress_finish done URL | fail MESSAGE | cancelled
+# Ends the job and sets PROGRESS_SHOWN. Safe to call when nothing was started.
+progress_finish() {
+  PROGRESS_SHOWN=false
+  [ -n "$PROGRESS_FD" ] || return 0
+  progress_emit "$*"
+  exec {PROGRESS_FD}>&-
+  PROGRESS_FD=""
+  wait "$PROGRESS_PID" 2>/dev/null && PROGRESS_SHOWN=true
+  rm -f "$PROGRESS_FIFO"
+  PROGRESS_PID=""
+  PROGRESS_FIFO=""
+  return 0
+}
+
+# Turns curl's --progress-bar output (stdin) into byte events. Anything that
+# isn't a percentage is a curl error message and goes to stderr untouched.
+progress_parse() {
+  local base=$1 length=$2 label=$3 final=$4
+  local seg tenths last=-1 started=false
+  while IFS= read -r -d $'\r' seg || [ -n "$seg" ]; do
+    if [[ $seg =~ ([0-9]+)[.,]([0-9])%[[:space:]]*$ ]]; then
+      tenths=$((10#${BASH_REMATCH[1]} * 10 + BASH_REMATCH[2]))
+      [ "$tenths" -eq "$last" ] && continue
+      last=$tenths
+      if ! $started && [ "$tenths" -gt 0 ]; then
+        started=true
+        progress_emit "state $label"
+      fi
+      progress_emit "bytes $((base + length * tenths / 1000))"
+      if $final && [ "$tenths" -ge 1000 ]; then
+        progress_emit "state Processing"
+      fi
+    else
+      seg=${seg//$'\n'/}
+      [ -n "${seg// /}" ] && printf '%s\n' "$seg" >&2
+    fi
+  done
+}
+
+# run_upload_curl BASE_BYTES LENGTH LABEL FINAL curl-args...
+# run_curl for the request that carries file data: reports bytes sent to the
+# progress helper and can be interrupted by zipline_cancel. BASE_BYTES is what
+# was already sent before this request, LENGTH the size of this request's data,
+# FINAL whether the server finishes the file after it.
+run_upload_curl() {
+  local base=$1 length=$2 label=$3 final=$4
+  shift 4
+
+  if [ -z "$PROGRESS_FD" ]; then
+    run_curl "$@"
+    return $?
+  fi
+
+  local response_file code_file err_fifo parser_pid curl_status
+  response_file=$(mktemp)
+  code_file=$(mktemp)
+  err_fifo=$(mktemp -u "${XDG_RUNTIME_DIR:-/tmp}/zipline-curl.XXXXXX")
+  mkfifo -m 600 "$err_fifo"
+
+  progress_parse "$base" "$length" "$label" "$final" <"$err_fifo" &
+  parser_pid=$!
+  curl --progress-bar -o "$response_file" -w "%{http_code}" "$@" >"$code_file" 2>"$err_fifo" &
+  CURL_PID=$!
+
+  wait "$CURL_PID"
+  curl_status=$?
+  if $ZIPLINE_CANCELLED; then
+    # wait was interrupted by USR1; reap the killed curl.
+    wait "$CURL_PID" 2>/dev/null
+    curl_status=$ZIPLINE_CANCEL_STATUS
+  fi
+  CURL_PID=""
+  wait "$parser_pid" 2>/dev/null
+
+  CURL_HTTP_CODE=$(<"$code_file")
+  CURL_RESPONSE=$(<"$response_file")
+  rm -f "$response_file" "$code_file" "$err_fifo"
+  return $curl_status
+}
+
 build_upload_headers() {
   UPLOAD_HEADERS=(-H "x-zipline-format: ${UPLOAD_FORMAT:-random}")
   [ -n "$UPLOAD_DOMAIN" ] && UPLOAD_HEADERS+=(-H "x-zipline-domain: $UPLOAD_DOMAIN")
@@ -133,14 +270,19 @@ extract_url_from_response() {
 }
 
 upload_direct() {
-  local file=$1 mime_type
+  local file=$1 mime_type file_size
   mime_type=$(mime_type_for_file "$file")
+  file_size=$(stat -c%s "$file")
 
-  if ! run_curl \
+  if ! run_upload_curl "$PROGRESS_DONE_BYTES" "$file_size" "${PROGRESS_PREFIX}Uploading" true \
     -H "authorization: $api_key" \
     "${UPLOAD_HEADERS[@]}" \
     -F "file=@${file};type=${mime_type};filename=$(basename "$file")" \
     "$BASE_URL/api/upload"; then
+    if $ZIPLINE_CANCELLED; then
+      echo "Upload cancelled"
+      return $ZIPLINE_CANCEL_STATUS
+    fi
     echo "Error: Upload request failed"
     [ -n "$CURL_RESPONSE" ] && echo "Response: $CURL_RESPONSE"
     return 1
@@ -170,12 +312,23 @@ upload_partial() {
   base_name=$(basename "$file")
   TEMP_CHUNK_DIR=$(mktemp -d "/tmp/zipline-partial.XXXXXX")
 
+  # Current Zipline returns a single-use partialToken with each non-final chunk
+  # and wants it back as x-zipline-p-token on the next one. Older servers used
+  # one partialIdentifier for the whole upload. Send whichever the server gave.
   local identifier=""
+  local token=""
   local url=""
   local offset=0
   local chunk_number=1
 
   while [ "$offset" -lt "$file_size" ]; do
+    if $ZIPLINE_CANCELLED; then
+      echo "Upload cancelled"
+      rm -rf "$TEMP_CHUNK_DIR"
+      TEMP_CHUNK_DIR=""
+      return $ZIPLINE_CANCEL_STATUS
+    fi
+
     local end=$((offset + chunk_size))
     if [ "$end" -gt "$file_size" ]; then
       end=$file_size
@@ -186,6 +339,7 @@ upload_partial() {
 
     echo "Uploading chunk ${chunk_number}/${total_chunks}..." >&2
 
+    # Zipline wants an inclusive range end and rejects anything else (E1002).
     local chunk_headers=(
       -H "authorization: $api_key"
       "${UPLOAD_HEADERS[@]}"
@@ -193,17 +347,30 @@ upload_partial() {
       -H "x-zipline-p-content-type: $mime_type"
       -H "x-zipline-p-content-length: $file_size"
       -H "x-zipline-p-lastchunk: $([ "$end" -eq "$file_size" ] && echo true || echo false)"
-      -H "content-range: bytes ${offset}-${end}/${file_size}"
+      -H "content-range: bytes ${offset}-$((end - 1))/${file_size}"
     )
 
     if [ -n "$identifier" ]; then
       chunk_headers+=(-H "x-zipline-p-identifier: $identifier")
     fi
+    if [ -n "$token" ]; then
+      chunk_headers+=(-H "x-zipline-p-token: $token")
+    fi
 
-    if ! run_curl \
+    local last_chunk=false
+    [ "$end" -eq "$file_size" ] && last_chunk=true
+
+    if ! run_upload_curl "$((PROGRESS_DONE_BYTES + offset))" "$((end - offset))" \
+      "${PROGRESS_PREFIX}Uploading chunk ${chunk_number}/${total_chunks}" "$last_chunk" \
       "${chunk_headers[@]}" \
       -F "file=@${chunk_file};type=${mime_type};filename=${base_name}" \
       "$BASE_URL/api/upload/partial"; then
+      if $ZIPLINE_CANCELLED; then
+        echo "Upload cancelled"
+        rm -rf "$TEMP_CHUNK_DIR"
+        TEMP_CHUNK_DIR=""
+        return $ZIPLINE_CANCEL_STATUS
+      fi
       echo "Error: Partial upload request failed"
       [ -n "$CURL_RESPONSE" ] && echo "Response: $CURL_RESPONSE"
       return 1
@@ -226,6 +393,7 @@ upload_partial() {
     if [ -z "$identifier" ]; then
       identifier=$(jq -r '.partialIdentifier // empty' <<<"$CURL_RESPONSE")
     fi
+    token=$(jq -r '.partialToken // empty' <<<"$CURL_RESPONSE")
 
     if [ "$end" -eq "$file_size" ]; then
       url=$(extract_url_from_response "$CURL_RESPONSE")
@@ -249,6 +417,7 @@ upload_partial() {
 
 # Upload one file, picking direct or chunked upload from the server's limits.
 # Call build_upload_headers and fetch_zipline_config first. Sets UPLOADED_URL.
+# Returns ZIPLINE_CANCEL_STATUS if cancelled from the progress notification.
 zipline_upload() {
   local file=$1 file_size
   UPLOADED_URL=""
@@ -261,11 +430,17 @@ zipline_upload() {
     return 1
   fi
 
+  progress_emit "file $(basename "$file")"
+  progress_emit "state ${PROGRESS_PREFIX}Sending request"
+
   if $ZIPLINE_CHUNKS_ENABLED && [ "$file_size" -ge "$ZIPLINE_PARTIAL_THRESHOLD_BYTES" ]; then
-    upload_partial "$file" || return 1
+    upload_partial "$file" || return $?
   else
-    upload_direct "$file" || return 1
+    upload_direct "$file" || return $?
   fi
+
+  PROGRESS_DONE_BYTES=$((PROGRESS_DONE_BYTES + file_size))
+  progress_emit "bytes $PROGRESS_DONE_BYTES"
 
   if [ -z "$UPLOADED_URL" ] || [ "$UPLOADED_URL" = "null" ]; then
     echo "Error: Could not extract URL from response"

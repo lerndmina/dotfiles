@@ -28,6 +28,9 @@ CAPTURE_HASH=""
 SKIPPED_DUPLICATE_UPLOAD=false
 
 cleanup() {
+  # No-op unless the script is dying with a progress job still open.
+  progress_finish fail "Upload stopped unexpectedly"
+
   if [ -n "$TEMP_CHUNK_DIR" ] && [ -d "$TEMP_CHUNK_DIR" ]; then
     rm -rf "$TEMP_CHUNK_DIR"
   fi
@@ -253,9 +256,22 @@ else
   UPLOAD_START_TIME=$(date +%s.%N)
   echo "Uploading ${CAPTURE_LABEL,,}..."
 
+  # Shows as a Plasma job notification if the upload runs longer than about a
+  # second; quick screenshots never trigger it.
+  progress_start "$(stat -c%s "$CAPTURE_FILE")" "$(basename "$CAPTURE_FILE")"
+
   build_upload_headers
   fetch_zipline_config
-  zipline_upload "$CAPTURE_FILE" || exit 1
+  zipline_upload "$CAPTURE_FILE"
+  upload_status=$?
+  if [ $upload_status -eq "$ZIPLINE_CANCEL_STATUS" ]; then
+    progress_finish cancelled
+    exit 1
+  elif [ $upload_status -ne 0 ]; then
+    progress_finish fail "${CAPTURE_LABEL} upload failed"
+    exit 1
+  fi
+  progress_finish done "$UPLOADED_URL"
 
   UPLOAD_END_TIME=$(date +%s.%N)
   UPLOAD_TIME=$(echo "$UPLOAD_END_TIME - $UPLOAD_START_TIME" | bc)
@@ -283,7 +299,8 @@ fi
 if command -v notify-send >/dev/null 2>&1; then
   if $SKIPPED_DUPLICATE_UPLOAD; then
     notify-send "${CAPTURE_LABEL} Reused" "Previous URL copied to clipboard: $url"
-  else
+  elif ! $PROGRESS_SHOWN; then
+    # A shown progress job already ended as the "Upload completed" notification.
     notify-send "${CAPTURE_LABEL} Uploaded" "URL copied to clipboard: $url"
   fi
 fi

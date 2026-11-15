@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Zipline Upload
+Comment=Identity for Zipline upload progress notifications (~/Scripts/upload-progress.py)
+Exec=/home/wild/Scripts/upload-file.sh %F
+Icon=cloud-upload
+NoDisplay=true
