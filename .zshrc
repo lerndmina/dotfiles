@@ -199,3 +199,15 @@ export PATH=/home/wild/.opencode/bin:$PATH
 
 export SDKMAN_DIR=$(brew --prefix sdkman-cli)/libexec
 [[ -s "${SDKMAN_DIR}/bin/sdkman-init.sh" ]] && source "${SDKMAN_DIR}/bin/sdkman-init.sh"
+eval "$(/home/wild/.local/bin/mise activate zsh)"
+
+
+# Added by Antigravity CLI installer
+export PATH="/home/wild/.local/bin:$PATH"
+
+# pi: start Ollama (ollama-pi.service) with pi, stop it when the last pi exits
+pi() { "$HOME/.local/bin/pi-ollama" "$@"; }
+# pi tool modes: pi = chat (no tools), piread = read-only, piedit = full. Switch mid-session with /mode chat|read|full
+pichat() { "$HOME/.local/bin/pi-ollama" --no-tools "$@"; }
+piread() { "$HOME/.local/bin/pi-ollama" --tools read,grep,find,ls "$@"; }
+piedit() { "$HOME/.local/bin/pi-ollama" --tools read,bash,edit,write,grep,find,ls "$@"; }
