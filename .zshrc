@@ -1,4 +1,4 @@
-eval "$(/opt/homebrew/bin/brew shellenv)"
+[[ -x /opt/homebrew/bin/brew ]] && eval "$(/opt/homebrew/bin/brew shellenv)"
 
 fastfetch
 [[ -f ~/.linuxify ]] && . ~/.linuxify
@@ -138,7 +138,7 @@ fi
 
 export PYENV_ROOT="$HOME/.pyenv"
 [[ -d $PYENV_ROOT/bin ]] && export PATH="$PYENV_ROOT/bin:$PATH"
-eval "$(pyenv init -)"
+(( $+commands[pyenv] )) && eval "$(pyenv init -)"
 
 # pnpm
 export PNPM_HOME="/home/wild/.local/share/pnpm"
@@ -148,7 +148,7 @@ case ":$PATH:" in
 esac
 # pnpm end
 
-export SSH_AUTH_SOCK=~/Library/Group\ Containers/2BUA8C4S2C.com.1password/t/agent.sock
+[[ $OSTYPE == darwin* ]] && export SSH_AUTH_SOCK=~/Library/Group\ Containers/2BUA8C4S2C.com.1password/t/agent.sock
 
 # Add Visual Studio Code (code)
 c() {
@@ -197,7 +197,7 @@ python_venv_auto_activate
 # opencode
 export PATH=/home/wild/.opencode/bin:$PATH
 
-export SDKMAN_DIR=$(brew --prefix sdkman-cli)/libexec
+(( $+commands[brew] )) && export SDKMAN_DIR=$(brew --prefix sdkman-cli)/libexec
 [[ -s "${SDKMAN_DIR}/bin/sdkman-init.sh" ]] && source "${SDKMAN_DIR}/bin/sdkman-init.sh"
 eval "$(/home/wild/.local/bin/mise activate zsh)"
 
